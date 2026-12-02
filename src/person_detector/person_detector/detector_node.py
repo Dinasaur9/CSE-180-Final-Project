@@ -1,14 +1,22 @@
 
 #!/usr/bin/env python3
 
+import time
+from pathlib import Path
+
 import rclpy
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 
 from sensor_msgs.msg import Image
-from ament_index_python.packages import get_package_share_directory
+from vision_msgs.msg import (
+    Detection2D,
+    Detection2DArray,
+    ObjectHypothesisWithPose,
+)
 
-from pathlib import Path
+from ament_index_python.packages import get_package_share_directory
+from cv_bridge import CvBridge
 from ultralytics import YOLO
 
 
@@ -17,7 +25,14 @@ class PersonDetector(Node):
     def __init__(self):
         super().__init__('person_detector')
 
-        # Locate the pretrained YOLO11n model.
+        # Initial detection settings.
+        self.confidence_threshold = 0.50
+        self.inference_interval = 0.5  # Maximum ~2 FPS
+        self.last_inference_time = -float('inf')
+
+        self.bridge = CvBridge()
+
+        # Load the pretrained YOLO11n model.
         package_share = Path(
             get_package_share_directory('person_detector')
         )
@@ -30,7 +45,14 @@ class PersonDetector(Node):
 
         self.get_logger().info('YOLO11n model loaded successfully')
 
-        # Subscribe to the robot's RGB camera.
+        # Publish detected people.
+        self.detection_publisher = self.create_publisher(
+            Detection2DArray,
+            '/detections',
+            10
+        )
+
+        # Subscribe to the warehouse RGB camera.
         self.image_subscriber = self.create_subscription(
             Image,
             '/rgbd_camera/image',
@@ -39,13 +61,100 @@ class PersonDetector(Node):
         )
 
         self.get_logger().info(
-            'Person detector subscribed to /rgbd_camera/image'
+            'Subscribed to /rgbd_camera/image; publishing /detections'
         )
 
     def image_callback(self, msg):
+
+        # Limit inference to approximately 2 FPS.
+        current_time = time.monotonic()
+
+        if (
+            current_time - self.last_inference_time
+            < self.inference_interval
+        ):
+            return
+
+        self.last_inference_time = current_time
+
+        # Convert the ROS2 RGB image into an OpenCV BGR image.
+        try:
+            image = self.bridge.imgmsg_to_cv2(
+                msg,
+                desired_encoding='bgr8'
+            )
+        except Exception as exc:
+            self.get_logger().error(
+                f'Image conversion failed: {exc}'
+            )
+            return
+
+        # Run YOLO inference.
+        try:
+            results = self.model.predict(
+                source=image,
+                conf=self.confidence_threshold,
+                classes=[0],  # COCO class 0 = person
+                device='cpu',
+                verbose=False
+            )
+        except Exception as exc:
+            self.get_logger().error(
+                f'YOLO inference failed: {exc}'
+            )
+            return
+
+        # Prepare the output message.
+        detection_array = Detection2DArray()
+
+        # Preserve the original camera timestamp and frame.
+        detection_array.header = msg.header
+
+        # Convert YOLO detections to ROS2 detections.
+        for result in results:
+
+            for box in result.boxes:
+
+                confidence = float(box.conf.item())
+                class_id = int(box.cls.item())
+
+                if class_id != 0:
+                    continue
+
+                if confidence < self.confidence_threshold:
+                    continue
+
+                x1, y1, x2, y2 = [
+                    float(value)
+                    for value in box.xyxy[0].tolist()
+                ]
+
+                detection = Detection2D()
+                detection.header = msg.header
+
+                # Bounding box center.
+                detection.bbox.center.position.x = (x1 + x2) / 2.0
+                detection.bbox.center.position.y = (y1 + y2) / 2.0
+                detection.bbox.center.theta = 0.0
+
+                # Bounding box dimensions in pixels.
+                detection.bbox.size_x = x2 - x1
+                detection.bbox.size_y = y2 - y1
+
+                # Class label and confidence.
+                hypothesis = ObjectHypothesisWithPose()
+                hypothesis.hypothesis.class_id = 'person'
+                hypothesis.hypothesis.score = confidence
+
+                detection.results.append(hypothesis)
+                detection_array.detections.append(detection)
+
+        # Publish even if no people were detected.
+        self.detection_publisher.publish(detection_array)
+
         self.get_logger().info(
-            f'Received image: {msg.width}x{msg.height}, '
-            f'encoding={msg.encoding}'
+            f'Published {len(detection_array.detections)} '
+            f'person detection(s)'
         )
 
 
@@ -57,10 +166,12 @@ def main(args=None):
     try:
         rclpy.spin(node)
     except KeyboardInterrupt:
-        pass
+        node.get_logger().info('Stopping person detector...')
     finally:
         node.destroy_node()
-        rclpy.shutdown()
+
+        if rclpy.ok():
+            rclpy.shutdown()
 
 
 if __name__ == '__main__':
