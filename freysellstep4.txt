@@ -1,0 +1,15 @@
+**Search Node – Warehouse Navigation Fix**
+
+The original search node was using starting-position values from a different simulation configuration, which caused an incorrect offset to be applied to the warehouse waypoints. As a result, the TurtleBot attempted to navigate to unintended locations and only reached 4 out of 9 waypoints during our initial test.
+
+I checked the TurtleBot's actual starting pose in Gazebo and confirmed it using the `/amcl_pose` ROS2 topic:
+
+- X = 2.12
+- Y = -21.30
+- Yaw = 1.57 radians
+
+I updated the search node to use the correct warehouse starting pose, removed the unnecessary waypoint offset, and adjusted the Nav2 initialization to avoid getting stuck while waiting for the initial pose.
+
+**Test Results:** The TurtleBot successfully reached all 9 waypoints, completed its rotations at each location, avoided collisions, and returned to its starting position.
+
+The updated search node is available on the `fix/warehouse-navigation` branch for further testing before merging into `main`.
