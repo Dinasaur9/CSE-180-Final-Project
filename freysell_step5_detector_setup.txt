@@ -171,3 +171,116 @@ The final dependency check returned:
 ```text
 No broken requirements found.
 ```
+
+## Running the ROS2 Person Detector — Step 5 Progress
+
+### Current Implementation
+
+We created a ROS2 Python package named `detector` (originally `person_detector`; renamed because the assignment requires `detector`) that uses the pretrained YOLO11n model.
+
+The package currently:
+- Loads `yolo11n.pt` from the installed ROS2 package directory.
+- Subscribes to `/rgbd_camera/image`.
+- Receives 320 × 240 RGB camera images from the Gazebo warehouse simulation.
+- Prints information about incoming camera frames.
+
+The package builds successfully and has been tested with the live Gazebo camera.
+
+**Update:** The node now publishes person detections to `/detections` (threshold 0.30, see detector_node.py).
+
+### How to Build and Run
+
+These commands assume you are using our existing Docker environment, with the required Python dependencies already installed.
+
+**1. Open a terminal inside Docker and navigate to the project:**
+
+```bash
+cd /MRTP
+```
+
+**2. Activate the Python virtual environment and source ROS2:**
+
+```bash
+source /.venv/bin/activate
+source /opt/ros/jazzy/setup.bash
+```
+
+**3. Prioritize the virtual environment's Python packages:**
+
+```bash
+export PYTHONPATH="/.venv/lib/python3.12/site-packages:$PYTHONPATH"
+```
+
+This is necessary because our ROS2 environment otherwise loads older system Python dependencies that conflict with PyTorch.
+
+**4. Build the detector package:**
+
+```bash
+colcon build --symlink-install --packages-select detector
+```
+
+**5. Source the workspace:**
+
+```bash
+source /MRTP/install/local_setup.bash
+```
+
+**6. Start the warehouse simulation in another terminal:**
+
+```bash
+ros2 launch gazeboenvs tb4_warehouse.launch.py
+```
+
+Make sure the ROS2 environment and workspace are sourced in the simulation terminal.
+
+**7. Run the detector node:**
+
+```bash
+ros2 run detector detector_node --ros-args -p use_sim_time:=true
+```
+
+### Expected Output
+
+```text
+[INFO] YOLO11n model loaded successfully
+[INFO] Person detector subscribed to /rgbd_camera/image
+[INFO] Received image: 320x240, encoding=rgb8
+```
+
+Stop the detector using `Ctrl+C`.
+
+## Step 5 — Testing Results and Findings
+
+**Test Date:** December 2, 2026
+
+### Successful Person Detection
+
+We successfully tested our YOLO11n person detector in the Gazebo warehouse simulation. After launching the detector node, we manually positioned the TurtleBot4 near a person and verified the detection through the ROS2 `/detections` topic.
+
+The detector identified a person with a confidence score of **0.8565 (85.65%)**, exceeding our configured confidence threshold of 0.30.
+
+The detection message included:
+
+- **Class:** person
+- **Confidence:** 85.65%
+- **Bounding box center:** (308.75, 77.60) pixels
+- **Bounding box dimensions:** 22.40 × 120.07 pixels
+- **Camera frame:** `oakd_rgb_camera_optical_frame`
+
+We also confirmed that the detector publishes an empty detection list when no person is recognized.
+
+### Environment Issues and Solutions
+
+During testing, we encountered Python dependency conflicts involving NumPy, OpenCV, PyTorch, and ROS2's `cv_bridge`.
+
+We resolved these issues by installing compatible package versions and prioritizing the virtual environment's Python packages over older system packages.
+
+After correcting the environment, we ran `python3 -m pip check`, which returned:
+
+`No broken requirements found.`
+
+### Conclusion
+
+Step 5 successfully demonstrates that our ROS2 detector can process live camera images, identify a person using YOLO11n, and publish the detection with a bounding box and confidence score.
+
+The next step is to use depth information and ROS2 coordinate transforms to estimate the detected person's position in the warehouse map. This functionality has not yet been implemented or verified.
