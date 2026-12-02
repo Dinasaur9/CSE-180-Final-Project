@@ -36,8 +36,9 @@ git switch *branch-name*
 
 
 
-
-GOOD TO NOTE: all points are given in world coords;
+Simulation Notes
+{
+    GOOD TO NOTE: all points are given in world coords;
 the robot sits at 0,-8 at start when odom is activated, odom will read 
 ZERO @ 0, -8
 Points of Interest:
@@ -85,3 +86,5 @@ point 7 middle of stacks
 point 8 stacks close to red
     x 1.6
     y -3.7
+}
+
