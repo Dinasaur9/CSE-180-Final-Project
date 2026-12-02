@@ -38,17 +38,32 @@ struct Waypoint
   bool spin;
 };
 
+// const std::vector<Waypoint> WAYPOINTS =
+// {
+//   {"P1 back left",                     -12.30,  4.00, true},
+//   {"P2 back right",                    -12.30, -5.30, true},
+//   {"P3 back middle, before red crates", -0.72,  0.58, true},
+//   {"P4 between aisles red/brown",        4.00,  3.36, true},
+//   {"P5 between aisles brown/blue",       8.55,  3.40, true},
+//   {"P6 behind blue",                    11.16,  3.40, true},
+//   {"P7 stock pile next to blue",         9.95, -3.70, true},
+//   {"P8 middle of stacks",                4.21, -3.70, true},
+//   {"P9 stacks close to red",             1.60, -3.70, true},
+// };
 const std::vector<Waypoint> WAYPOINTS =
 {
-  {"P1 back left",                     -12.30,  4.00, true},
-  {"P2 back right",                    -12.30, -5.30, true},
-  {"P3 back middle, before red crates", -0.72,  0.58, true},
-  {"P4 between aisles red/brown",        4.00,  3.36, true},
-  {"P5 between aisles brown/blue",       8.55,  3.40, true},
-  {"P6 behind blue",                    11.16,  3.40, true},
-  {"P7 stock pile next to blue",         9.95, -3.70, true},
-  {"P8 middle of stacks",                4.21, -3.70, true},
-  {"P9 stacks close to red",             1.60, -3.70, true},
+  {"P1",   2.13, -11.83, true},
+  {"P2",  -5.26, -11.83, true},
+  {"P3", -12.69, -11.82, true},
+  {"P4",  11.70, -11.84, true},
+  {"P5",  11.69, -18.45, true},
+  {"P6",  11.69, -23.84, true},
+  {"P7",   0.16,   6.63, true},
+  {"P8",  -0.61,  13.12, true},
+  {"P9",  -0.60,  22.90, true},
+  {"P10", -7.00,  19.48, true},
+  {"P11", 13.22,  15.04, true},
+  {"P12", 12.51,  18.24, true},
 };
 
 const int SPIN_STEPS = 4;
