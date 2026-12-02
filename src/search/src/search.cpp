@@ -1,24 +1,54 @@
-
-// CSE180 Final Project -- TEMPORARY warehouse navigation test
+// CSE180 Final Project -- search node
 //
-// Uses the warehouse's actual starting pose.
-// Keeps the original 9 waypoints unchanged.
-// Waits for Nav2 action servers without calling WaitUntilNav2Active().
+// 1. Navigation: visits 12 hardcoded waypoints in the warehouse map frame with
+//    the MRTP Navigator, spins in place at each one, then returns to the start.
+//    It waits for the Nav2 action servers directly instead of calling
+//    WaitUntilNav2Active(), which hung waiting for the initial pose (AMCL is
+//    already initialized by the launch file).
 //
-// Restore the original search.cpp after testing.
+// 2. Person localization (PersonLocator node, runs on its own thread):
+//    for every "person" box published by the detector on /detections
+//      a) depth  = median of the valid depth pixels in the central part of the
+//                  box, taken from the depth image with the same timestamp
+//      b) pinhole: X = (u - cx) * d / fx,  Y = (v - cy) * d / fy,  Z = d
+//                  (camera optical frame: x right, y down, z forward)
+//      c) TF2:     optical frame -> map, using the transform AT THE IMAGE
+//                  TIMESTAMP (the robot may be turning when the image is taken)
+//      filters:    depth <= 6 m (measured detector range), real box height
+//                  1.1-2.3 m (rejects chairs), center 0.2-2 m above floor
+//      d) merge:   within MERGE_DISTANCE (0.6 m) of a known person -> same
+//                  person, update its running average; otherwise a new person.
+//                  People seen only once are ignored as likely false positives.
+//    Results are published live as a MarkerArray on /people_markers and printed
+//    when the robot is back at the start.
+//
+// Run with:  ros2 run search search --ros-args -p use_sim_time:=true
 
+#include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <deque>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "rclcpp/rclcpp.hpp"
+#include "rclcpp_action/rclcpp_action.hpp"
+#include "geometry_msgs/msg/point_stamped.hpp"
 #include "geometry_msgs/msg/pose.hpp"
-#include "navigation/navigation.hpp"
-
 #include "nav2_msgs/action/navigate_to_pose.hpp"
 #include "nav2_msgs/action/spin.hpp"
-#include "rclcpp_action/rclcpp_action.hpp"
+#include "navigation/navigation.hpp"
+#include "sensor_msgs/msg/camera_info.hpp"
+#include "sensor_msgs/msg/image.hpp"
+#include "tf2/exceptions.h"
+#include "tf2_geometry_msgs/tf2_geometry_msgs.hpp"
+#include "tf2_ros/buffer.h"
+#include "tf2_ros/transform_listener.h"
+#include "vision_msgs/msg/detection2_d_array.hpp"
+#include "visualization_msgs/msg/marker_array.hpp"
 
 // ---------------------------------------------------------------------------
 // Warehouse configuration
@@ -38,18 +68,6 @@ struct Waypoint
   bool spin;
 };
 
-// const std::vector<Waypoint> WAYPOINTS =
-// {
-//   {"P1 back left",                     -12.30,  4.00, true},
-//   {"P2 back right",                    -12.30, -5.30, true},
-//   {"P3 back middle, before red crates", -0.72,  0.58, true},
-//   {"P4 between aisles red/brown",        4.00,  3.36, true},
-//   {"P5 between aisles brown/blue",       8.55,  3.40, true},
-//   {"P6 behind blue",                    11.16,  3.40, true},
-//   {"P7 stock pile next to blue",         9.95, -3.70, true},
-//   {"P8 middle of stacks",                4.21, -3.70, true},
-//   {"P9 stacks close to red",             1.60, -3.70, true},
-// };
 const std::vector<Waypoint> WAYPOINTS =
 {
   {"P1",   2.13, -11.83, true},
@@ -58,10 +76,14 @@ const std::vector<Waypoint> WAYPOINTS =
   {"P4",  11.70, -11.84, true},
   {"P5",  11.69, -18.45, true},
   {"P6",  11.69, -23.84, true},
+  {"M1",   9.00,  -1.50, true},   // middle band, right (gap between P4 and P7)
+  {"M2",  -9.00,  -1.50, true},   // middle band, left  (gap between P3 and P7)
   {"P7",   0.16,   6.63, true},
   {"P8",  -0.61,  13.12, true},
   {"P9",  -0.60,  22.90, true},
   {"P10", -7.00,  19.48, true},
+  {"W1", -12.50,  12.00, true},   // west strip, walled off on the east/south:
+                                  // not visible from any other waypoint
   {"P11", 13.22,  15.04, true},
   {"P12", 12.51,  18.24, true},
 };
@@ -70,7 +92,341 @@ const int SPIN_STEPS = 4;
 const double SPIN_STEP_ANGLE = 2.0 * M_PI / SPIN_STEPS;
 
 // ---------------------------------------------------------------------------
-// Helpers
+// Person localization
+// ---------------------------------------------------------------------------
+struct Person
+{
+  double x;
+  double y;
+  int count;   // number of detections merged into this estimate
+};
+
+class PersonLocator : public rclcpp::Node
+{
+public:
+  PersonLocator()
+  : Node("person_locator",
+      rclcpp::NodeOptions().parameter_overrides({{"use_sim_time", true}}))
+  {
+    merge_distance_ = declare_parameter("merge_distance", 0.6);
+    min_detections_ = declare_parameter("min_detections", 2);
+    // Measured detector range (step 5): reliable up to ~6 m. All false
+    // positives seen in testing (chairs) came from views beyond 7.5 m.
+    max_depth_ = declare_parameter("max_depth", 6.0);
+    body_radius_ = declare_parameter("body_radius", 0.15);  // surface -> center
+    // Real-world height of the bounding box (pixels * depth / fy). Standing
+    // people measured 1.65-1.68 m; chairs/furniture are below ~1 m.
+    min_box_height_ = declare_parameter("min_box_height", 1.1);
+    max_box_height_ = declare_parameter("max_box_height", 2.3);
+
+    tf_buffer_ = std::make_shared<tf2_ros::Buffer>(get_clock());
+    tf_listener_ = std::make_shared<tf2_ros::TransformListener>(*tf_buffer_);
+
+    info_sub_ = create_subscription<sensor_msgs::msg::CameraInfo>(
+      "/rgbd_camera/camera_info", rclcpp::SensorDataQoS(),
+      [this](sensor_msgs::msg::CameraInfo::ConstSharedPtr msg) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        fx_ = msg->k[0];
+        fy_ = msg->k[4];
+        cx_ = msg->k[2];
+        cy_ = msg->k[5];
+        have_info_ = true;
+      });
+
+    depth_sub_ = create_subscription<sensor_msgs::msg::Image>(
+      "/rgbd_camera/depth_image", rclcpp::SensorDataQoS(),
+      [this](sensor_msgs::msg::Image::ConstSharedPtr msg) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        depth_images_.push_back(msg);
+        if (depth_images_.size() > 30) {   // ~3 s at 10 Hz
+          depth_images_.pop_front();
+        }
+      });
+
+    det_sub_ = create_subscription<vision_msgs::msg::Detection2DArray>(
+      "/detections", 10,
+      std::bind(&PersonLocator::detections_callback, this, std::placeholders::_1));
+
+    marker_pub_ = create_publisher<visualization_msgs::msg::MarkerArray>(
+      "/people_markers", 10);
+    marker_timer_ = create_wall_timer(
+      std::chrono::seconds(1), std::bind(&PersonLocator::publish_markers, this));
+
+    RCLCPP_INFO(get_logger(),
+      "Person locator ready (merge %.2f m, min %d detections, max depth %.1f m, "
+      "box height %.1f-%.1f m)",
+      merge_distance_, min_detections_, max_depth_, min_box_height_, max_box_height_);
+  }
+
+  // Prints the final list: people seen at least min_detections_ times.
+  void print_results()
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    int found = 0;
+    int ignored = 0;
+    RCLCPP_INFO(get_logger(), "================ PEOPLE FOUND ================");
+    for (const auto & p : people_) {
+      if (p.count < min_detections_) {
+        ignored++;
+        continue;
+      }
+      found++;
+      RCLCPP_INFO(get_logger(), "Person %d: x = %6.2f, y = %6.2f  (%d detections)",
+        found, p.x, p.y, p.count);
+    }
+    RCLCPP_INFO(get_logger(), "Total: %d people (%d single-detection candidates ignored)",
+      found, ignored);
+    RCLCPP_INFO(get_logger(), "Filtered out: %d boxes with implausible size, "
+      "%d with implausible height above floor", rejected_size_, rejected_height_);
+    RCLCPP_INFO(get_logger(), "==============================================");
+  }
+
+private:
+  void detections_callback(vision_msgs::msg::Detection2DArray::ConstSharedPtr msg)
+  {
+    if (msg->detections.empty()) {
+      return;
+    }
+
+    sensor_msgs::msg::Image::ConstSharedPtr depth;
+    double fx, fy, cx, cy;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (!have_info_) {
+        RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000, "No camera_info yet");
+        return;
+      }
+      fx = fx_; fy = fy_; cx = cx_; cy = cy_;
+      depth = find_depth(msg->header.stamp);
+    }
+    if (!depth) {
+      RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000,
+        "No depth image matching detection timestamp");
+      return;
+    }
+
+    for (const auto & det : msg->detections) {
+      const double u = det.bbox.center.position.x;
+      const double v = det.bbox.center.position.y;
+
+      // a) robust depth inside the box
+      double d;
+      if (!median_depth(*depth, u, v, det.bbox.size_x, det.bbox.size_y, d)) {
+        continue;
+      }
+
+      // Size check: real height of the box. Skipped when the box touches the
+      // top/bottom image border, since then the person is cut off.
+      const double box_height = det.bbox.size_y * d / fy;
+      const bool cut_off = (v - det.bbox.size_y / 2.0) <= 2.0 ||
+        (v + det.bbox.size_y / 2.0) >= static_cast<double>(depth->height) - 2.0;
+      if (!cut_off && (box_height < min_box_height_ || box_height > max_box_height_)) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        rejected_size_++;
+        RCLCPP_DEBUG(get_logger(), "Rejected box %.2f m tall at %.2f m", box_height, d);
+        continue;
+      }
+
+      // b) pinhole model -> 3D point in the camera optical frame
+      double X = (u - cx) * d / fx;
+      double Y = (v - cy) * d / fy;
+      double Z = d;
+
+      // The depth hits the front of the body; push the point back along the
+      // viewing ray by about the body radius to estimate the person's center.
+      const double range = std::sqrt(X * X + Y * Y + Z * Z);
+      const double scale = (range + body_radius_) / range;
+      X *= scale; Y *= scale; Z *= scale;
+
+      geometry_msgs::msg::PointStamped p_cam;
+      p_cam.header = msg->header;   // optical frame + image timestamp
+      p_cam.point.x = X;
+      p_cam.point.y = Y;
+      p_cam.point.z = Z;
+
+      // c) transform into map at the image timestamp
+      geometry_msgs::msg::PointStamped p_map;
+      try {
+        p_map = tf_buffer_->transform(p_cam, "map", tf2::durationFromSec(0.3));
+      } catch (const tf2::TransformException & ex) {
+        RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000,
+          "TF to map failed: %s", ex.what());
+        continue;
+      }
+
+      // Sanity check: a person's torso is between ~0.2 m and ~2 m above floor.
+      if (p_map.point.z < 0.2 || p_map.point.z > 2.0) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        rejected_height_++;
+        RCLCPP_DEBUG(get_logger(), "Rejected detection at height %.2f m", p_map.point.z);
+        continue;
+      }
+
+      // d) merge with known people
+      add_observation(p_map.point.x, p_map.point.y, d,
+        det.results.empty() ? 0.0 : det.results[0].hypothesis.score);
+    }
+  }
+
+  // Depth image whose stamp matches the detection's (same camera frame time).
+  sensor_msgs::msg::Image::ConstSharedPtr find_depth(const rclcpp::Time & stamp)
+  {
+    sensor_msgs::msg::Image::ConstSharedPtr best;
+    double best_dt = 0.06;   // images come every 0.1 s
+    for (const auto & img : depth_images_) {
+      const double dt = std::fabs((rclcpp::Time(img->header.stamp) - stamp).seconds());
+      if (dt < best_dt) {
+        best_dt = dt;
+        best = img;
+      }
+    }
+    return best;
+  }
+
+  // Median of valid depth pixels in the central part of the bounding box
+  // (central 40% of the width, 50% of the height), so that pixels on the
+  // wall or shelf behind the person are mostly excluded.
+  bool median_depth(const sensor_msgs::msg::Image & img, double u, double v,
+    double w, double h, double & out)
+  {
+    if (img.encoding != "32FC1") {
+      RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000,
+        "Unexpected depth encoding %s", img.encoding.c_str());
+      return false;
+    }
+    const int u0 = std::max(0, static_cast<int>(u - 0.2 * w));
+    const int u1 = std::min(static_cast<int>(img.width) - 1, static_cast<int>(u + 0.2 * w));
+    const int v0 = std::max(0, static_cast<int>(v - 0.25 * h));
+    const int v1 = std::min(static_cast<int>(img.height) - 1, static_cast<int>(v + 0.25 * h));
+
+    std::vector<float> values;
+    for (int r = v0; r <= v1; r++) {
+      const float * row = reinterpret_cast<const float *>(&img.data[r * img.step]);
+      for (int c = u0; c <= u1; c++) {
+        const float z = row[c];
+        // +inf = nothing in range; camera near clip is 0.3 m
+        if (std::isfinite(z) && z >= 0.3f && z <= max_depth_) {
+          values.push_back(z);
+        }
+      }
+    }
+    if (values.size() < 5) {
+      return false;
+    }
+    auto mid = values.begin() + values.size() / 2;
+    std::nth_element(values.begin(), mid, values.end());
+    out = *mid;
+    return true;
+  }
+
+  void add_observation(double x, double y, double depth, double score)
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    // nearest known person (2D distance on the map)
+    Person * nearest = nullptr;
+    double nearest_dist = merge_distance_;
+    for (auto & p : people_) {
+      const double dist = std::hypot(p.x - x, p.y - y);
+      if (dist < nearest_dist) {
+        nearest_dist = dist;
+        nearest = &p;
+      }
+    }
+
+    if (nearest) {
+      // running average of all detections of this person
+      nearest->count++;
+      nearest->x += (x - nearest->x) / nearest->count;
+      nearest->y += (y - nearest->y) / nearest->count;
+      if (nearest->count == min_detections_) {
+        RCLCPP_INFO(get_logger(), "Confirmed person at (%.2f, %.2f)", nearest->x, nearest->y);
+      }
+    } else {
+      people_.push_back({x, y, 1});
+      RCLCPP_INFO(get_logger(),
+        "New candidate at (%.2f, %.2f), depth %.2f m, confidence %.2f",
+        x, y, depth, score);
+    }
+  }
+
+  void publish_markers()
+  {
+    visualization_msgs::msg::MarkerArray array;
+
+    visualization_msgs::msg::Marker clear;
+    clear.action = visualization_msgs::msg::Marker::DELETEALL;
+    array.markers.push_back(clear);
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    int id = 0;
+    int number = 0;
+    for (const auto & p : people_) {
+      const bool confirmed = p.count >= min_detections_;
+
+      visualization_msgs::msg::Marker body;
+      body.header.frame_id = "map";
+      body.header.stamp = now();
+      body.ns = "people";
+      body.id = id++;
+      body.type = visualization_msgs::msg::Marker::CYLINDER;
+      body.action = visualization_msgs::msg::Marker::ADD;
+      body.pose.position.x = p.x;
+      body.pose.position.y = p.y;
+      body.pose.position.z = 0.9;
+      body.pose.orientation.w = 1.0;
+      body.scale.x = 0.5;
+      body.scale.y = 0.5;
+      body.scale.z = 1.8;
+      body.color.r = confirmed ? 0.1f : 0.6f;
+      body.color.g = confirmed ? 0.9f : 0.6f;
+      body.color.b = confirmed ? 0.1f : 0.6f;
+      body.color.a = confirmed ? 0.8f : 0.3f;
+      array.markers.push_back(body);
+
+      if (confirmed) {
+        visualization_msgs::msg::Marker label = body;
+        label.id = id++;
+        label.type = visualization_msgs::msg::Marker::TEXT_VIEW_FACING;
+        label.pose.position.z = 2.1;
+        label.scale.z = 0.4;
+        label.color.r = label.color.g = label.color.b = label.color.a = 1.0f;
+        char text[64];
+        std::snprintf(text, sizeof(text), "Person %d (%d)", ++number, p.count);
+        label.text = text;
+        array.markers.push_back(label);
+      }
+    }
+    marker_pub_->publish(array);
+  }
+
+  double merge_distance_;
+  int min_detections_;
+  double max_depth_;
+  double body_radius_;
+  double min_box_height_;
+  double max_box_height_;
+  int rejected_size_ = 0;
+  int rejected_height_ = 0;
+
+  std::shared_ptr<tf2_ros::Buffer> tf_buffer_;
+  std::shared_ptr<tf2_ros::TransformListener> tf_listener_;
+
+  rclcpp::Subscription<sensor_msgs::msg::CameraInfo>::SharedPtr info_sub_;
+  rclcpp::Subscription<sensor_msgs::msg::Image>::SharedPtr depth_sub_;
+  rclcpp::Subscription<vision_msgs::msg::Detection2DArray>::SharedPtr det_sub_;
+  rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr marker_pub_;
+  rclcpp::TimerBase::SharedPtr marker_timer_;
+
+  std::mutex mutex_;
+  bool have_info_ = false;
+  double fx_ = 0.0, fy_ = 0.0, cx_ = 0.0, cy_ = 0.0;
+  std::deque<sensor_msgs::msg::Image::ConstSharedPtr> depth_images_;
+  std::vector<Person> people_;
+};
+
+// ---------------------------------------------------------------------------
+// Navigation helpers
 // ---------------------------------------------------------------------------
 geometry_msgs::msg::Pose::SharedPtr make_pose(
     double x, double y, double yaw)
@@ -90,7 +446,8 @@ geometry_msgs::msg::Pose::SharedPtr make_pose(
 bool wait_for_task(Navigator & navigator)
 {
   while (rclcpp::ok() && !navigator.IsTaskComplete()) {
-    // Navigator processes action callbacks internally.
+    // Navigator processes action callbacks internally; the PersonLocator
+    // keeps processing detections on its own executor thread meanwhile.
   }
 
   if (!rclcpp::ok()) {
@@ -176,22 +533,21 @@ int main(int argc, char ** argv)
         rclcpp::Parameter("use_sim_time", true));
   }
 
-  RCLCPP_INFO(
-      navigator->get_logger(),
-      "Warehouse navigation test starting.");
+  // Person localization runs on its own thread so detections keep being
+  // processed while the main thread blocks on navigation tasks.
+  auto locator = std::make_shared<PersonLocator>();
+  rclcpp::executors::SingleThreadedExecutor executor;
+  executor.add_node(locator);
+  std::thread locator_thread([&executor]() { executor.spin(); });
 
   RCLCPP_INFO(
       navigator->get_logger(),
-      "Start pose: (%.2f, %.2f, %.2f)",
+      "Warehouse search starting. Start pose: (%.2f, %.2f, %.2f)",
       START_X, START_Y, START_YAW);
 
-  // Do not reset AMCL's pose during this test.
-  // The warehouse launch already initializes AMCL.
-  //
-  // The original WaitUntilNav2Active() call is deliberately
-  // bypassed because it was stuck waiting for initial pose.
-
-  // Verify the Nav2 action servers are available.
+  // AMCL is initialized by the warehouse launch file, so we do not publish an
+  // initial pose. WaitUntilNav2Active() is bypassed because it hung waiting
+  // for the initial pose; we wait for the action servers we need instead.
   using NavigateToPose = nav2_msgs::action::NavigateToPose;
   using Spin = nav2_msgs::action::Spin;
 
@@ -215,11 +571,6 @@ int main(int argc, char ** argv)
         "Navigation action server not available yet.");
   }
 
-  if (!rclcpp::ok()) {
-    rclcpp::shutdown();
-    return 1;
-  }
-
   RCLCPP_INFO(
       navigator->get_logger(),
       "Waiting for Nav2 spin action server...");
@@ -232,41 +583,28 @@ int main(int argc, char ** argv)
         "Spin action server not available yet.");
   }
 
-  if (!rclcpp::ok()) {
-    rclcpp::shutdown();
-    return 1;
-  }
-
-  RCLCPP_INFO(
-      navigator->get_logger(),
-      "Nav2 action servers available. Starting waypoint test.");
-
   double prev_x = START_X;
   double prev_y = START_Y;
   int reached = 0;
 
-  // Test the original nine warehouse waypoints.
   for (size_t i = 0;
        i < WAYPOINTS.size() && rclcpp::ok();
        i++) {
     const Waypoint & wp = WAYPOINTS[i];
 
-    // No translation offset: use warehouse map coordinates.
-    const double x = wp.x;
-    const double y = wp.y;
-
+    // Arrive facing the direction of travel.
     const double yaw =
-        std::atan2(y - prev_y, x - prev_x);
+        std::atan2(wp.y - prev_y, wp.x - prev_x);
 
-    if (go_to(*navigator, x, y, yaw, wp.name)) {
+    if (go_to(*navigator, wp.x, wp.y, yaw, wp.name)) {
       reached++;
 
       if (wp.spin) {
         look_around(*navigator, wp.name);
       }
 
-      prev_x = x;
-      prev_y = y;
+      prev_x = wp.x;
+      prev_y = wp.y;
     } else {
       RCLCPP_ERROR(
           navigator->get_logger(),
@@ -294,7 +632,10 @@ int main(int argc, char ** argv)
       reached,
       WAYPOINTS.size());
 
+  locator->print_results();
+
+  executor.cancel();
+  locator_thread.join();
   rclcpp::shutdown();
   return 0;
 }
-
