@@ -28,13 +28,17 @@ git push - SE - Self Explainitory
 
 git pull - SE
 
+git switch *branch-name*
+[
+    fix/warehouse-navigation
+    main
+]
 
 
 
-
-
-
-GOOD TO NOTE: all points are given in world coords;
+Simulation Notes
+{
+    GOOD TO NOTE: all points are given in world coords;
 the robot sits at 0,-8 at start when odom is activated, odom will read 
 ZERO @ 0, -8
 Points of Interest:
@@ -82,3 +86,24 @@ point 7 middle of stacks
 point 8 stacks close to red
     x 1.6
     y -3.7
+}
+
+
+warehouse notes:
+{
+    Initial Point of cart: 
+    2.12 -21.3
+    points of Interest in order:
+    1. 2.13 -11.83
+    2. -5.26 -11.83
+    3. -12.69 -11.82
+    4. 11.70 -11.84
+    5. 11.69 -18.45
+    6. 11.69 -23.84
+    7. 0.16 6.63
+    8. -0.61 13.12
+    9. -0.6 22.90
+    10. -7 19.48
+    11. 13.22 15.04
+    12. 12.51 18.24
+}
