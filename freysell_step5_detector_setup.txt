@@ -1,0 +1,173 @@
+# CSE 180 Final Project — Step 5: YOLO Person Detector Setup
+
+## 1. Objective
+
+The goal of Step 5 is to implement a ROS2 Python node that subscribes to the warehouse robot's RGB camera, detects people using a pretrained YOLO model, and publishes the results as `vision_msgs/msg/Detection2DArray`.
+
+Each detection will include a bounding box and confidence score. The output message will preserve the original image header so that future nodes can associate detections with the correct camera frame and timestamp.
+
+## 2. Model Selection
+
+**Model:** YOLO11n (YOLO11 Nano)  
+**Model file:** `yolo11n.pt`  
+**Library:** Ultralytics 8.4.225
+
+We selected YOLO11n because it is a lightweight pretrained object detection model that already recognizes people. This means we do not need to train a custom model.
+
+The nano version is a good starting point for CPU inference because it requires fewer computational resources than larger YOLO11 variants.
+
+## 3. Environment
+
+- ROS2 Jazzy
+- Python 3.12.3
+- Docker environment
+- Virtual environment: `/.venv`
+- Project directory: `/MRTP`
+- Camera topic: `/rgbd_camera/image`
+- Camera encoding: `rgb8`
+- Camera resolution: 320 × 240
+
+## 4. Required Dependencies
+
+| Package | Version | Purpose |
+|---|---|---|
+| ultralytics | 8.4.225 | YOLO11 model loading and inference |
+| torch | 2.15.0+cu132 | Neural network execution |
+| numpy | 1.26.4 | Image array operations |
+| opencv-python | 4.10.0.84 | Image processing and color conversion |
+| setuptools | 79.0.1 | Python packaging and ROS2 build compatibility |
+| typing_extensions | 4.16.0 | Python typing support required by PyTorch |
+| sympy | 1.14.0 | PyTorch dependency |
+| cffi | Installed | Dependency required by PyNaCl |
+
+ROS2 dependencies already available through Jazzy:
+
+- `rclpy`
+- `sensor_msgs`
+- `vision_msgs`
+- `cv_bridge`
+
+These ROS2 packages should be provided through the ROS2 environment rather than installed separately using pip.
+
+## 5. Installation
+
+Activate the existing virtual environment and source ROS2 Jazzy.
+
+```bash
+source /.venv/bin/activate
+source /opt/ros/jazzy/setup.bash
+```
+
+Install Ultralytics:
+
+```bash
+python3 -m pip install "ultralytics==8.4.225"
+```
+
+Restore the NumPy version compatible with ROS2's `cv_bridge`:
+
+```bash
+python3 -m pip install --force-reinstall --no-deps "numpy==1.26.4"
+```
+
+Install compatible OpenCV and setuptools versions:
+
+```bash
+python3 -m pip install --no-deps \
+  "opencv-python==4.10.0.84" \
+  "setuptools==79.0.1"
+```
+
+Install the missing dependency if needed:
+
+```bash
+python3 -m pip install cffi
+```
+
+If the installed `typing_extensions` package is outdated:
+
+```bash
+python3 -m pip install --upgrade --ignore-installed typing_extensions
+```
+
+Note: The exact installation sequence may need adjustment depending on the initial Docker environment.
+
+## 6. Python Path Conflict
+
+### Problem
+
+After installing Ultralytics, PyTorch initially failed with:
+
+```text
+ImportError: cannot import name 'Format' from 'typing_extensions'
+```
+
+The problem occurred because Python loaded an outdated system package from:
+
+```text
+/usr/lib/python3/dist-packages/
+```
+
+instead of the newer package installed in:
+
+```text
+/.venv/lib/python3.12/site-packages/
+```
+
+### Solution
+
+Prioritize the virtual environment's Python packages:
+
+```bash
+export PYTHONPATH="/.venv/lib/python3.12/site-packages:$PYTHONPATH"
+```
+
+This resolved the `typing_extensions` import issue.
+
+Important: This is a temporary setting for the current terminal session. It must be applied again in a new terminal unless a permanent environment configuration is created.
+
+## 7. NumPy and cv_bridge Conflict
+
+### Problem
+
+Installing Ultralytics initially installed NumPy 2.5.5.
+
+However, the ROS2 Jazzy `cv_bridge` module in our Docker environment was compiled against NumPy 1.x.
+
+This caused the error:
+
+```text
+A module that was compiled using NumPy 1.x cannot be run in NumPy 2.5.5
+```
+
+### Solution
+
+Downgrade NumPy:
+
+```bash
+python3 -m pip install --force-reinstall --no-deps "numpy==1.26.4"
+```
+
+Afterward, ROS2 image conversion worked successfully.
+
+## 8. OpenCV and setuptools Conflicts
+
+Running:
+
+```bash
+python3 -m pip check
+```
+
+initially reported:
+
+- OpenCV 5.1.0 required NumPy 2.x.
+- setuptools 84.0.0 exceeded the version supported by colcon-core.
+- PyNaCl required the missing `cffi` package.
+
+We resolved these conflicts by installing compatible OpenCV and setuptools versions and adding `cffi`.
+
+The final dependency check returned:
+
+```text
+No broken requirements found.
+```
