@@ -176,7 +176,7 @@ No broken requirements found.
 
 ### Current Implementation
 
-We created a ROS2 Python package named `person_detector` that uses the pretrained YOLO11n model.
+We created a ROS2 Python package named `detector` (originally `person_detector`; renamed because the assignment requires `detector`) that uses the pretrained YOLO11n model.
 
 The package currently:
 - Loads `yolo11n.pt` from the installed ROS2 package directory.
@@ -186,7 +186,7 @@ The package currently:
 
 The package builds successfully and has been tested with the live Gazebo camera.
 
-**Note:** Person detection, bounding box generation, and publishing to `/detections` are still in development.
+**Update:** The node now publishes person detections to `/detections` (threshold 0.30, see detector_node.py).
 
 ### How to Build and Run
 
@@ -216,7 +216,7 @@ This is necessary because our ROS2 environment otherwise loads older system Pyth
 **4. Build the detector package:**
 
 ```bash
-colcon build --symlink-install --packages-select person_detector
+colcon build --symlink-install --packages-select detector
 ```
 
 **5. Source the workspace:**
@@ -236,7 +236,7 @@ Make sure the ROS2 environment and workspace are sourced in the simulation termi
 **7. Run the detector node:**
 
 ```bash
-ros2 run person_detector detector_node
+ros2 run detector detector_node --ros-args -p use_sim_time:=true
 ```
 
 ### Expected Output

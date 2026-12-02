@@ -23,18 +23,23 @@ from ultralytics import YOLO
 class PersonDetector(Node):
 
     def __init__(self):
-        super().__init__('person_detector')
+        super().__init__('detector')
 
-        # Initial detection settings.
-        self.confidence_threshold = 0.50
-        self.inference_interval = 0.5  # Maximum ~2 FPS
+        # Detection settings (override with --ros-args -p name:=value).
+        # Threshold 0.30: measured in the warehouse sim, a fully visible
+        # person scores 0.37-0.46 at 3-6 m (320x240 camera), so 0.50 missed
+        # them; frames with no person scored <= 0.14 for class "person".
+        self.confidence_threshold = self.declare_parameter(
+            'confidence_threshold', 0.30).value
+        max_rate_hz = self.declare_parameter('max_rate_hz', 2.0).value
+        self.inference_interval = 1.0 / max_rate_hz
         self.last_inference_time = -float('inf')
 
         self.bridge = CvBridge()
 
         # Load the pretrained YOLO11n model.
         package_share = Path(
-            get_package_share_directory('person_detector')
+            get_package_share_directory('detector')
         )
 
         model_path = package_share / 'models' / 'yolo11n.pt'
@@ -61,7 +66,9 @@ class PersonDetector(Node):
         )
 
         self.get_logger().info(
-            'Subscribed to /rgbd_camera/image; publishing /detections'
+            'Subscribed to /rgbd_camera/image; publishing /detections '
+            f'(threshold {self.confidence_threshold:.2f}, '
+            f'max {1.0 / self.inference_interval:.1f} Hz)'
         )
 
     def image_callback(self, msg):
@@ -152,10 +159,16 @@ class PersonDetector(Node):
         # Publish even if no people were detected.
         self.detection_publisher.publish(detection_array)
 
-        self.get_logger().info(
-            f'Published {len(detection_array.detections)} '
-            f'person detection(s)'
-        )
+        # Only log frames that contain people, to keep the terminal readable.
+        if detection_array.detections:
+            scores = ', '.join(
+                f'{d.results[0].hypothesis.score:.2f}'
+                for d in detection_array.detections
+            )
+            self.get_logger().info(
+                f'Detected {len(detection_array.detections)} '
+                f'person(s), confidence: {scores}'
+            )
 
 
 def main(args=None):

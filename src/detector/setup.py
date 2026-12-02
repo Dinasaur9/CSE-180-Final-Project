@@ -1,6 +1,6 @@
 from setuptools import find_packages, setup
 
-package_name = 'person_detector'
+package_name = 'detector'
 
 setup(
     name=package_name,
@@ -33,7 +33,7 @@ setup(
     },
         entry_points={
             'console_scripts': [
-                'detector_node = person_detector.detector_node:main',
+                'detector_node = detector.detector_node:main',
             ],
         },
 )
