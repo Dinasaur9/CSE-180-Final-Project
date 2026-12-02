@@ -15,7 +15,24 @@ rqt_graph # Very Useful
 colcon build from the deepest file directory you can
 
 RUN WAREHOUSE
-ros2 launch gazeboenvs tb4_simulation.launch.py
+ros2 launch gazeboenvs tb4_warehouse.launch.py
+
+
+Git Commands
+
+git add . - Adds everything
+
+git commit -m "Leave a message of what your changing just like this"
+
+git push - SE - Self Explainitory
+
+git pull - SE
+
+git switch *branch-name*
+[
+    fix/warehouse-navigation
+    main
+]
 
 
 
