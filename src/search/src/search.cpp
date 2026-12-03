@@ -17,7 +17,9 @@
 //      filters:    depth <= 6 m (measured detector range), real box height
 //                  1.1-2.3 m (rejects chairs), center 0.2-2 m above floor
 //      d) merge:   within MERGE_DISTANCE (0.6 m) of a known person -> same
-//                  person, update its running average; otherwise a new person.
+//                  person, update its running average (weighted 1/d^2, since
+//                  robot-pose errors grow with range); otherwise a new person.
+//                  Estimates that drift within 0.6 m of each other are merged.
 //                  People seen only once are ignored as likely false positives.
 //    Results are published live as a MarkerArray on /people_markers and printed
 //    when the robot is back at the start.
@@ -70,9 +72,15 @@ struct Waypoint
 
 const std::vector<Waypoint> WAYPOINTS =
 {
-  {"P1",   2.13, -11.83, true},
-  {"P2",  -5.26, -11.83, true},
+  // Bottom corridor below the shelves: the far ends of the aisles (y < -18)
+  // were out of range of P1-P3 (a person at (-12, -21.5) was missed).
+  {"B1",   3.00, -23.00, true},
+  {"B2",  -4.50, -23.00, true},
+  {"B3", -12.00, -23.00, true},
+  // Aisles, visited right to left after B3 to avoid backtracking.
   {"P3", -12.69, -11.82, true},
+  {"P2",  -5.26, -11.83, true},
+  {"P1",   2.13, -11.83, true},
   {"P4",  11.70, -11.84, true},
   {"P5",  11.69, -18.45, true},
   {"P6",  11.69, -23.84, true},
@@ -98,7 +106,8 @@ struct Person
 {
   double x;
   double y;
-  int count;   // number of detections merged into this estimate
+  int count;      // number of detections merged into this estimate
+  double weight;  // sum of detection weights (1 / depth^2)
 };
 
 class PersonLocator : public rclcpp::Node
@@ -319,6 +328,12 @@ private:
     return true;
   }
 
+  static double observation_weight(double depth)
+  {
+    const double d = std::max(depth, 0.5);
+    return 1.0 / (d * d);
+  }
+
   void add_observation(double x, double y, double depth, double score)
   {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -336,17 +351,53 @@ private:
 
     if (nearest) {
       // running average of all detections of this person
+      // Weighted running average. The robot's own pose error (AMCL, measured
+      // ~0.2 m and ~2.6 deg in testing) moves an estimate by more the farther
+      // away the person is, so close views get more weight: w = 1 / d^2.
+      const double w = observation_weight(depth);
       nearest->count++;
-      nearest->x += (x - nearest->x) / nearest->count;
-      nearest->y += (y - nearest->y) / nearest->count;
+      nearest->weight += w;
+      nearest->x += w * (x - nearest->x) / nearest->weight;
+      nearest->y += w * (y - nearest->y) / nearest->weight;
       if (nearest->count == min_detections_) {
         RCLCPP_INFO(get_logger(), "Confirmed person at (%.2f, %.2f)", nearest->x, nearest->y);
       }
     } else {
-      people_.push_back({x, y, 1});
+      people_.push_back({x, y, 1, observation_weight(depth)});
       RCLCPP_INFO(get_logger(),
         "New candidate at (%.2f, %.2f), depth %.2f m, confidence %.2f",
         x, y, depth, score);
+    }
+
+    merge_close_people();
+  }
+
+  // Running averages drift as more views come in, so two entries created for
+  // the same person (e.g. first seen from far away, then close up) can end up
+  // closer than merge_distance_. Combine such pairs with a count-weighted
+  // average. Caller must hold mutex_.
+  void merge_close_people()
+  {
+    bool merged = true;
+    while (merged) {
+      merged = false;
+      for (size_t i = 0; i < people_.size() && !merged; i++) {
+        for (size_t j = i + 1; j < people_.size() && !merged; j++) {
+          Person & a = people_[i];
+          const Person & b = people_[j];
+          if (std::hypot(a.x - b.x, a.y - b.y) < merge_distance_) {
+            const double wsum = a.weight + b.weight;
+            a.x = (a.x * a.weight + b.x * b.weight) / wsum;
+            a.y = (a.y * a.weight + b.y * b.weight) / wsum;
+            a.weight = wsum;
+            a.count += b.count;
+            RCLCPP_INFO(get_logger(), "Merged two estimates into (%.2f, %.2f), %d detections",
+              a.x, a.y, a.count);
+            people_.erase(people_.begin() + j);
+            merged = true;
+          }
+        }
+      }
     }
   }
 
