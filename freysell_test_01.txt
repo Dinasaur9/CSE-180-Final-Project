@@ -1,0 +1,130 @@
+# CSE 180 Final Project — Search the Warehouse
+
+## End-to-End Integration Test 01
+
+**Test date:** December 2, 2026  
+**Environment:** Default warehouse simulation  
+**Result:** Passed
+
+## 1. Objective
+
+The purpose of this test was to verify the integration of autonomous navigation, YOLO11n person detection, depth-based localization, duplicate merging, and the robot's return to its starting pose.
+
+The main goal was to correctly identify both people in the default warehouse and estimate their map positions within the required tolerance of approximately 0.5 m.
+
+## 2. System Configuration
+
+| Parameter | Value |
+|---|---|
+| Detection model | YOLO11n |
+| Confidence threshold | 0.30 |
+| Maximum inference rate | 2 Hz |
+| Maximum accepted depth | 6.0 m |
+| Duplicate-merging distance | 0.6 m |
+| Minimum accepted observations | 2 |
+| Position averaging | Depth-weighted running average |
+| Physical bounding box height | 1.1–2.3 m |
+| Detection center height above floor | 0.2–2.0 m |
+| Robot starting position | (2.12, -21.30) m |
+| Robot starting orientation | 1.57 rad |
+
+The physical bounding box height filter is skipped when the bounding box touches the top or bottom image boundary, since the person may be partially outside the camera's field of view.
+
+## 3. Autonomous Navigation Results
+
+The robot successfully visited all **18 waypoints**, performed its search routine, and returned to its starting pose.
+
+Waypoint P9 initially failed but was successfully reached after clearing the costmaps and retrying. This demonstrated that the navigation recovery mechanism worked during this test.
+
+| Metric | Result |
+|---|---:|
+| Waypoints reached | 18/18 |
+| Actual number of people | 2 |
+| Confirmed people | 2 |
+| Missed people | 0 |
+| Additional confirmed people | 0 |
+| Returned to starting pose | Yes |
+
+## 4. Person Localization Results
+
+The final estimated positions were compared against the original positions recorded in Gazebo.
+
+| Person | Ground truth (x, y) m | Estimated (x, y) m | Observations | Error (m) |
+|---|---|---|---:|---:|
+| Person 1 — Standing | (1.00, -1.00) | (1.10, -0.69) | 23 | 0.326 |
+| Person 2 — Walking model | (-12.00, 15.00) | (-11.86, 15.17) | 27 | 0.220 |
+
+The localization error was calculated using the Euclidean distance between the estimated and ground-truth positions:
+
+`Error = sqrt((estimated_x - actual_x)^2 + (estimated_y - actual_y)^2)`
+
+| Localization metric | Result |
+|---|---:|
+| Person 1 error | 32.57 cm |
+| Person 2 error | 22.02 cm |
+| Mean localization error | 27.30 cm |
+| Maximum localization error | 32.57 cm |
+| Required accuracy tolerance | Approximately 50 cm |
+
+Both estimated positions were within the required tolerance of 0.5 m, demonstrating successful person localization in the default warehouse.
+
+**Note:** These calculations assume that the recorded Gazebo positions remained fixed during testing. If the walking model changes its position, time-matched ground-truth coordinates are necessary for an accurate comparison.
+
+## 5. YOLO Detection and False-Positive Filtering
+
+The YOLO11n detector uses a confidence threshold of 0.30 to improve sensitivity to distant or partially visible people. Although a lower threshold increases the possibility of false positives, the C++ localization node provides additional geometric filtering before accepting observations.
+
+During this test, detection confidence scores ranged from approximately 0.31 to 0.93. Seven detector log entries reported two bounding boxes within the same image, suggesting possible false positives or duplicate detections.
+
+The localization node produced the following filtering results:
+
+| Filtering result | Count |
+|---|---:|
+| Bounding boxes rejected for implausible size | 5 |
+| Detections rejected for implausible height | 1 |
+| Single-observation candidates excluded | 0 |
+| Final confirmed people | 2 |
+
+Although the final system correctly reported both people without additional confirmed false positives, the current logs do not establish exactly how each extra bounding box was handled.
+
+The confidence threshold will remain at 0.30 for subsequent tests to evaluate its effectiveness under more challenging conditions.
+
+## 6. Duplicate Merging and Position Estimation
+
+The duplicate-merging mechanism is implemented in the `PersonLocator` class within `search.cpp`.
+
+The system calculates the Euclidean distance between each new observation and existing person estimates:
+
+- If the distance is less than 0.6 m, the observation is merged with the nearest existing person.
+- Otherwise, a new person candidate is created.
+- Existing estimates that become closer than 0.6 m are also merged.
+- Candidates with fewer than two accepted observations are excluded from the final results.
+
+Instead of using a simple arithmetic average, the system uses a depth-weighted running average:
+
+`weight = 1 / max(depth, 0.5)^2`
+
+This gives greater importance to closer observations, reducing the influence of localization errors associated with distant detections.
+
+A limitation of this approach is that two different people standing less than 0.6 m apart may be incorrectly merged.
+
+## 7. Conclusion
+
+The first end-to-end integration test was successful. The robot reached all 18 waypoints, correctly identified both people, estimated their positions with a mean localization error of approximately 27.30 cm, and returned to its starting pose.
+
+The results demonstrate that the detector, navigation system, localization pipeline, and duplicate-merging mechanism work together successfully in the default warehouse environment.
+
+However, additional testing is necessary to evaluate the system's reliability in unfamiliar configurations.
+
+## 8. Future Testing
+
+The following scenarios will be evaluated in subsequent integration tests:
+
+- Multiple people distributed throughout the warehouse.
+- People partially hidden behind shelves.
+- Multiple people visible within the same camera image.
+- People positioned in areas with limited waypoint coverage.
+- People standing close to the 0.6 m merging boundary.
+- An empty warehouse to evaluate false-positive rejection.
+
+The current system configuration will be preserved as the baseline for comparison.
