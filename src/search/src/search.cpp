@@ -1,6 +1,6 @@
 // CSE180 Final Project -- search node
 //
-// 1. Navigation: visits 12 hardcoded waypoints in the warehouse map frame with
+// 1. Navigation: visits 18 hardcoded waypoints in the warehouse map frame with
 //    the MRTP Navigator, spins in place at each one, then returns to the start.
 //    It waits for the Nav2 action servers directly instead of calling
 //    WaitUntilNav2Active(), which hung waiting for the initial pose (AMCL is
