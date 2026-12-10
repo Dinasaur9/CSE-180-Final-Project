@@ -30,7 +30,7 @@ class PersonDetector(Node):
         # person scores 0.37-0.46 at 3-6 m (320x240 camera), so 0.50 missed
         # them; frames with no person scored <= 0.14 for class "person".
         self.confidence_threshold = self.declare_parameter(
-            'confidence_threshold', 0.30).value
+            'confidence_threshold', 0.50).value
         max_rate_hz = self.declare_parameter('max_rate_hz', 2.0).value
         self.inference_interval = 1.0 / max_rate_hz
         self.last_inference_time = -float('inf')
