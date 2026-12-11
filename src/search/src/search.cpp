@@ -1,6 +1,6 @@
 // CSE180 Final Project -- search node
 //
-// 1. Navigation: visits 18 hardcoded waypoints in the warehouse map frame with
+// 1. Navigation: visits 20 hardcoded waypoints in the warehouse map frame with
 //    the MRTP Navigator, spins in place at each one, then returns to the start.
 //    It waits for the Nav2 action servers directly instead of calling
 //    WaitUntilNav2Active(), which hung waiting for the initial pose (AMCL is
@@ -21,6 +21,9 @@
 //                  robot-pose errors grow with range); otherwise a new person.
 //                  Estimates that drift within 0.6 m of each other are merged.
 //                  People seen only once are ignored as likely false positives.
+//                  The final list also combines confirmed people closer than
+//                  final_merge_distance (1.5 m): far views of one person can
+//                  land up to ~1.3 m apart due to the robot's pose error.
 //    Results are published live as a MarkerArray on /people_markers and printed
 //    when the robot is back at the start.
 //
@@ -86,10 +89,17 @@ const std::vector<Waypoint> WAYPOINTS =
   {"P6",  11.69, -23.84, true},
   {"M1",   9.00,  -1.50, true},   // middle band, right (gap between P4 and P7)
   {"M2",  -9.00,  -1.50, true},   // middle band, left  (gap between P3 and P7)
+  {"W3", -11.50,   0.50, true},   // west end of the middle band, just south of
+                                  // the west-strip wall: 6.2 m from M2, so a
+                                  // person there (demo world: (-13.1, 3.2)) was
+                                  // only seen at the edge of detector range
   {"P7",   0.16,   6.63, true},
   {"P8",  -0.61,  13.12, true},
   {"P9",  -0.60,  22.90, true},
   {"P10", -7.00,  19.48, true},
+  {"W2", -12.50,  20.00, true},   // top-left corner: 7.5 m from P10, out of
+                                  // detector range (demo-world person 4 at
+                                  // (-13.3, 23.6) was only seen from far away)
   {"W1", -12.50,  12.00, true},   // west strip, walled off on the east/south:
                                   // not visible from any other waypoint
   {"P11", 13.22,  15.04, true},
@@ -127,6 +137,10 @@ public:
     // people measured 1.65-1.68 m; chairs/furniture are below ~1 m.
     min_box_height_ = declare_parameter("min_box_height", 1.1);
     max_box_height_ = declare_parameter("max_box_height", 2.3);
+    // Final consolidation of the confirmed list. Far-away views of the same
+    // person can land 0.6-1.3 m apart because of the robot's own pose error
+    // (AMCL), which created duplicate people in the demo world.
+    final_merge_distance_ = declare_parameter("final_merge_distance", 1.5);
 
     tf_buffer_ = std::make_shared<tf2_ros::Buffer>(get_clock());
     tf_listener_ = std::make_shared<tf2_ros::TransformListener>(*tf_buffer_);
@@ -167,18 +181,21 @@ public:
       merge_distance_, min_detections_, max_depth_, min_box_height_, max_box_height_);
   }
 
-  // Prints the final list: people seen at least min_detections_ times.
+  // Prints the final list: people seen at least min_detections_ times, with
+  // confirmed estimates closer than final_merge_distance_ combined.
   void print_results()
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    int found = 0;
     int ignored = 0;
-    RCLCPP_INFO(get_logger(), "================ PEOPLE FOUND ================");
     for (const auto & p : people_) {
       if (p.count < min_detections_) {
         ignored++;
-        continue;
       }
+    }
+    const auto final_list = final_people();
+    int found = 0;
+    RCLCPP_INFO(get_logger(), "================ PEOPLE FOUND ================");
+    for (const auto & p : final_list) {
       found++;
       RCLCPP_INFO(get_logger(), "Person %d: x = %6.2f, y = %6.2f  (%d detections)",
         found, p.x, p.y, p.count);
@@ -401,6 +418,36 @@ private:
     }
   }
 
+  // Confirmed people, with estimates closer than final_merge_distance_
+  // combined (weighted by their 1/d^2 weights). Caller must hold mutex_.
+  std::vector<Person> final_people() const
+  {
+    std::vector<Person> list;
+    for (const auto & p : people_) {
+      if (p.count >= min_detections_) {
+        list.push_back(p);
+      }
+    }
+    bool merged = true;
+    while (merged) {
+      merged = false;
+      for (size_t i = 0; i < list.size() && !merged; i++) {
+        for (size_t j = i + 1; j < list.size() && !merged; j++) {
+          if (std::hypot(list[i].x - list[j].x, list[i].y - list[j].y) < final_merge_distance_) {
+            const double wsum = list[i].weight + list[j].weight;
+            list[i].x = (list[i].x * list[i].weight + list[j].x * list[j].weight) / wsum;
+            list[i].y = (list[i].y * list[i].weight + list[j].y * list[j].weight) / wsum;
+            list[i].weight = wsum;
+            list[i].count += list[j].count;
+            list.erase(list.begin() + j);
+            merged = true;
+          }
+        }
+      }
+    }
+    return list;
+  }
+
   void publish_markers()
   {
     visualization_msgs::msg::MarkerArray array;
@@ -410,9 +457,17 @@ private:
     array.markers.push_back(clear);
 
     std::lock_guard<std::mutex> lock(mutex_);
+    // Confirmed people (consolidated, same list as the printout) in green,
+    // single-detection candidates in gray.
+    std::vector<Person> shown = final_people();
+    for (const auto & p : people_) {
+      if (p.count < min_detections_) {
+        shown.push_back(p);
+      }
+    }
     int id = 0;
     int number = 0;
-    for (const auto & p : people_) {
+    for (const auto & p : shown) {
       const bool confirmed = p.count >= min_detections_;
 
       visualization_msgs::msg::Marker body;
@@ -457,6 +512,7 @@ private:
   double body_radius_;
   double min_box_height_;
   double max_box_height_;
+  double final_merge_distance_;
   int rejected_size_ = 0;
   int rejected_height_ = 0;
 
