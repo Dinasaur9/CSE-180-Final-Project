@@ -1,0 +1,151 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>CSE 180 Final Project Report</title>
+<style>
+  @page { size: letter; margin: 0.45in 0.5in; }
+  * { box-sizing: border-box; }
+  body { font-family: "Segoe UI", Arial, sans-serif; font-size: 9.7pt; line-height: 1.32; color: #111; margin: 0; }
+  h2 { break-after: avoid; page-break-after: avoid; }
+  .two, table { break-inside: avoid; }
+  h1 { font-size: 13pt; margin: 0 0 1pt; }
+  .authors { font-size: 9pt; color: #333; margin-bottom: 4pt; }
+  h2 { font-size: 10pt; margin: 6pt 0 2pt; padding-bottom: 1pt; border-bottom: 1px solid #999; }
+  p { margin: 0 0 3pt; }
+  ul { margin: 0 0 3pt; padding-left: 14pt; }
+  li { margin: 0 0 1pt; }
+  table { border-collapse: collapse; margin: 2pt 0 4pt; font-size: 9pt; }
+  th, td { border: 1px solid #bbb; padding: 1pt 4pt; text-align: left; }
+  th { background: #eee; }
+  code { font-family: Consolas, monospace; font-size: 8.3pt; }
+  .fig { float: right; width: 2.45in; margin: 2pt 0 4pt 10pt; font-size: 8pt; color: #333; }
+  .fig img { width: 100%; border: 1px solid #ccc; display: block; }
+  .summary { background: #f3f6fa; border: 1px solid #c9d4e2; padding: 3pt 6pt; margin-bottom: 4pt; }
+  .clear { clear: both; }
+  .two { display: flex; gap: 10pt; }
+  .two > div { flex: 1; }
+</style>
+</head>
+<body>
+
+<h1>CSE 180 Final Project: Searching the Warehouse</h1>
+<div class="authors">Matthew Tabel · Dina Seoudi · Freysell Perez Rugama</div>
+
+<div class="summary">
+A TurtleBot 4 searches the simulated warehouse on its own: it drives 20 waypoints with Nav2 and spins 360° at each,
+a YOLO11n detector finds people, and the search node converts each detection to a map position (depth + pinhole model + TF2),
+merges repeat sightings, returns to the start and prints the list.
+<b>Results:</b> official demo world <b>4/4 people</b> (mean error 0.19 m, no duplicates or false positives);
+default world <b>2/2</b>; extra 5-person test <b>5/5</b>; every estimate within the 0.5 m tolerance.
+</div>
+
+<h2>1. Step 3: Warehouse exploration (<code>ros2 launch gazeboenvs tb4_warehouse.launch.py</code>)</h2>
+<ol style="margin:0 0 3pt; padding-left:14pt">
+  <li><b>Camera topics:</b> <code>/rgbd_camera/image</code> (sensor_msgs/Image, 320×240, rgb8), <code>/rgbd_camera/depth_image</code> (320×240, 32FC1),
+  <code>/rgbd_camera/camera_info</code> (CameraInfo). All in frame <code>oakd_rgb_camera_optical_frame</code>.</li>
+  <li><b>Intrinsics and pinhole model:</b> fx = fy = 221.765 px, cx = 160, cy = 120 (from K). A pixel (u, v) with depth d is the point
+  X = (u − cx)·d/fx, Y = (v − cy)·d/fy, Z = d. Example: (200, 140) at 3 m → (0.541, 0.271, 3.0) m.</li>
+  <li><b>TF2:</b> <code>tf2_echo base_link oakd_rgb_camera_optical_frame</code> gives translation (−0.060, 0, 0.244) m and rotation (roll, pitch, yaw) = (−90°, 0°, −90°),
+  i.e. R = [[0,0,1],[−1,0,0],[0,−1,0]]. Robot frame: +X forward, +Y left, +Z up. Optical frame: <b>+X right, +Y down, +Z forward</b>
+  (computer-vision convention, matching image columns/rows and the viewing direction).</li>
+  <li><b>Depth:</b> 32-bit float in <b>meters</b>; pixels with nothing in range hold <b>+inf</b> (399 of 76,800 in a sample frame). Camera clip range 0.3–100 m, 10 Hz.
+  We use only finite values between 0.3 m and our 6 m detection limit.</li>
+  <li><b>Nav2 / MRTP:</b> <code>ros2 action list</code> shows 17 action servers (e.g. <code>navigate_to_pose</code>, <code>spin</code>, <code>follow_waypoints</code>, <code>backup</code>).
+  We use <code>navigate_to_pose</code> and <code>spin</code> through the <code>Navigator</code> methods <code>GoToPose</code>, <code>Spin</code>, <code>IsTaskComplete</code>,
+  <code>GetResult</code> and <code>ClearAllCostmaps</code> (GoToPose/Spin return once the goal is accepted, so we poll IsTaskComplete).</li>
+  <li><b>People in the default world</b> (Gazebo entity tree): Person 1 (standing) at <b>(1.00, −1.00)</b>, Person 2 (walking) at <b>(−12.00, 15.00)</b>;
+  robot start (2.12, −21.30), yaw 1.57. Gazebo world and Nav2 map coordinates coincide in this world.</li>
+</ol>
+
+<h2>2. Waypoint planning</h2>
+<div class="fig">
+  <img src="images/waypoints_20_small.jpg" alt="Map of the 20 waypoints">
+  <b>Figure 1.</b> The 20 waypoints. Blue: original P1–P12; orange: added. Circles: 6 m detection range. Grey: route.
+  Red: default-world people; magenta D1–D4: demo-world people.
+</div>
+<p><code>search.cpp</code> visits 20 waypoints in the map frame, starting from (2.12, −21.30), yaw 1.57. At each stop the robot turns
+4 × 90° for a full 360° view, then returns to the start after the last one. If a goal fails it clears the costmaps and retries once,
+then skips it so the search continues. Arrival yaw points along the direction of travel.</p>
+<p>The design rule: <b>every open area must be within ~6 m</b> (the reliable detector range) of a stop. The original 12 waypoints
+(P1–P12) covered the aisles and open areas; testing exposed gaps, so 8 were added:</p>
+<ul>
+  <li><b>B1–B3</b> (bottom corridor, y = −23): far ends of the aisles were more than 6 m from P1–P3; a person there was missed.</li>
+  <li><b>M1, M2</b> (9.0 / −9.0, −1.5): middle band, between the aisles and P7.</li>
+  <li><b>W1</b> (−12.5, 12.0): the west strip is walled off; no other stop can see into it.</li>
+  <li><b>W2</b> (−12.5, 20.0): top-left corner, 7.5 m from P10 (out of range).</li>
+  <li><b>W3</b> (−11.5, 0.5): west end of the middle band, 6.2 m from M2 (edge of range).</li>
+</ul>
+<p><b>Visiting order:</b> B1, B2, B3, P3, P2, P1, P4, P5, P6, M1, M2, W3, P7, P8, P9, P10, W2, W1, P11, P12 → start.
+The aisles are visited right-to-left after B3 so the robot does not backtrack.</p>
+
+<h2>3. Person detector</h2>
+<p>The <code>detector</code> package runs the pretrained Ultralytics <b>YOLO11n</b> model, keeping only COCO class 0 ("person").
+It subscribes to <code>/rgbd_camera/image</code>, runs at most <b>2 frames/s</b> (~35 ms per frame on CPU), and publishes
+<code>vision_msgs/Detection2DArray</code> on <code>/detections</code> (box center, size, score). The input image header is copied to the
+output so the search node gets the exact image timestamp and camera frame for TF2.</p>
+<p><b>Threshold 0.50</b> (parameter <code>confidence_threshold</code>). We first used 0.30, because early tests showed people at 3–6 m
+scoring only 0.37–0.46 while person-free frames scored ≤ 0.14. Later runs scored higher (0.31–0.93) and 0.30 let more false boxes
+through, so we raised it to 0.50. The risk is missing a distant or partly hidden person, but each person is seen many times from
+several stops, and in the demo world all 4 people were detected at 0.50 (scores 0.50–0.93).
+<b>Range:</b> reliable to about <b>6 m</b>; nothing was detected at 7.5 m. This sets the 6 m depth cutoff and the waypoint spacing.</p>
+<div class="clear"></div>
+
+<h2>4. Person localization (<code>PersonLocator</code> node, own thread inside <code>search</code>)</h2>
+<p>Subscribes to <code>/detections</code>, the depth image and <code>camera_info</code>, with a tf2 Buffer/TransformListener. For each person box:</p>
+<ol style="margin:0 0 3pt; padding-left:14pt">
+  <li><b>Depth:</b> median of valid pixels (0.3–6 m) in the central 40% × 50% of the box, from the depth image with the matching timestamp; the median ignores background at the box edges.</li>
+  <li><b>Size filter:</b> real box height = pixel height × d / fy must be 1.1–2.3 m (rejects chairs); skipped if the box is cut off by the image border.</li>
+  <li><b>3D point</b> with the pinhole model, pushed 0.15 m further along the ray to mark the body center instead of its front.</li>
+  <li><b>TF2 to <code>map</code> at the image timestamp</b>, because the robot is usually turning when the image is taken; the point must be 0.2–2.0 m above the floor.</li>
+  <li><b>Merge (M = 0.6 m):</b> a point within 0.6 m of a known person updates it with a weighted running average, weight 1/d², so close views count more. People seen only once are ignored.</li>
+  <li><b>Final merge (1.5 m):</b> before printing, confirmed people closer than 1.5 m are combined (same weights). Markers on <code>/people_markers</code> (RViz) show the same list.</li>
+</ol>
+
+<h2>5. Results (error = (x, y) distance to the true Gazebo position; tolerance 0.5 m)</h2>
+<div class="two">
+<div>
+<b>Official demo world</b> (<code>demo_world_Lab-02L.sdf</code>, 4 people + 2 extra chairs), final code
+<table>
+  <tr><th>Person</th><th>True (x, y)</th><th>Estimated</th><th>Error</th><th>Det.</th></tr>
+  <tr><td>1</td><td>(8.30, −23.00)</td><td>(8.41, −23.07)</td><td>0.13 m</td><td>22</td></tr>
+  <tr><td>2</td><td>(−13.10, 3.20)</td><td>(−13.23, 3.24)</td><td>0.14 m</td><td>26</td></tr>
+  <tr><td>3</td><td>(9.00, 15.20)</td><td>(8.87, 15.01)</td><td>0.23 m</td><td>22</td></tr>
+  <tr><td>4</td><td>(−13.30, 23.60)</td><td>(−13.18, 23.84)</td><td>0.27 m</td><td>24</td></tr>
+</table>
+20/20 waypoints, returned to start. <b>4/4 found, mean error 0.19 m</b>, no duplicates; the chairs were not reported.
+A second run on another computer: 4/4, errors 0.13–0.24 m.
+</div>
+<div>
+<b>Default world</b> (2 people), final code
+<table>
+  <tr><th>Person</th><th>True (x, y)</th><th>Estimated</th><th>Error</th><th>Det.</th></tr>
+  <tr><td>1 standing</td><td>(1.00, −1.00)</td><td>(1.10, −0.76)</td><td>0.26 m</td><td>16</td></tr>
+  <tr><td>2 walking</td><td>(−12.00, 15.00)</td><td>(−11.95, 15.14)</td><td>0.15 m</td><td>35</td></tr>
+</table>
+20/20 waypoints, <b>2/2 found</b>, no false positives.<br>
+<b>Extra 5-person test</b> (3 people spawned, incl. one partly hidden behind a shelf and one at the far end of an aisle):
+<b>5/5 found exactly once</b>, errors 0.04–0.36 m, no false positives (earlier 18-waypoint code).
+</div>
+</div>
+
+<h2>6. Failure analysis: duplicate people in the demo world (fixed)</h2>
+<p>Before the fix, the demo world printed <b>5 or 7 people instead of 4</b>, and the count changed from run to run and laptop to laptop.
+Persons 2 and 4 stand in the far west corners and were seen only from 5.4–6 m away. At that range, the robot's own pose error
+(AMCL: measured ~0.2 m and ~2.6°; 2.6° alone shifts a point 6 m away by ~0.27 m) moved each sighting enough that views of one person
+landed 0.6–1.5 m apart, beyond the 0.6 m merge distance, so one person became two or three. One run even printed "4" by coincidence:
+two real people each counted twice, while the other two were never reached (the simulation had been paused by pressing space in Gazebo,
+which made Nav2 lose its heartbeat and shut down).</p>
+<table>
+  <tr><th>Code</th><th>Printed</th><th>What really happened</th></tr>
+  <tr><td>Before the fixes</td><td>5 / 7</td><td>All 4 found, but persons 2 and 4 duplicated</td></tr>
+  <tr><td>+ final 1.5 m merge, + W2</td><td>4</td><td>Correct count, but person 2 was 0.72 m off (only 2 detections, all from 6 m)</td></tr>
+  <tr><td>+ W3 (final code)</td><td>4</td><td>All 4 within 0.5 m (two runs); person 2 now 24–26 detections</td></tr>
+</table>
+<p><b>Fix:</b> W2 and W3 let the robot see those people up close, and the 1.5 m final merge combines estimates still split at the end
+(in the verification run person 4 split 0.85 m and was merged correctly). Earlier, the same cause produced a duplicate of default-world
+person 2; weighting sightings by 1/d² fixed that. <b>Limitations:</b> two people closer than 1.5 m are reported as one; people farther than
+6 m from every stop are missed; every estimate inherits AMCL's error.</p>
+
+</body>
+</html>
